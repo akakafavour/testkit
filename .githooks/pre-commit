@@ -1,0 +1,7 @@
+#!/bin/sh
+# TestKit ship gate as a plain git hook, for hosts without lifecycle
+# hooks (or as a second line of defence behind them).
+# Enable in a governed repo:  git config core.hooksPath .githooks
+# Ungoverned repos (no .testkit/) are never blocked.
+set -eu
+exec testkit hook pre-commit

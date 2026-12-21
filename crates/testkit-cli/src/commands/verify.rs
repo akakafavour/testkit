@@ -1,4 +1,4 @@
-//! `testkit verify` — replay scenarios, capture evidence, and write signed receipts.
+//! `testkit verify` — replay scenarios, capture evidence, and write tamper-evident receipts.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,16 +19,20 @@ use serde_json::{json, Value};
 use testkit_core::receipt::{
     next_receipt_id, HardwareMetrics, ReceiptBuilder, ReceiptStatus, Severity, Violation,
 };
-use testkit_core::telemetry::{ResourceEnvelope, RunawayKind, TelemetryWatcher};
+use testkit_core::telemetry::{
+    target_is_local, HostProfile, ResourceEnvelope, RunawayKind, TelemetryWatcher,
+};
 use testkit_core::time_travel::{parse_jump_spec, VirtualClock};
 use testkit_core::EvidenceStore;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_SAMPLES: usize = 120;
 const HARD_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const TRACE_BODY_LIMIT: usize = 4_000;
 const LOG_BODY_LIMIT: usize = 100_000;
+const MAX_LOAD_WORKERS: u32 = 256;
+const MAX_LOAD_SECONDS: u64 = 600;
+const MAX_LOAD_SAMPLES: usize = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Scenario schema
@@ -39,6 +43,8 @@ const LOG_BODY_LIMIT: usize = 100_000;
 enum ScenarioKind {
     Process,
     Http,
+    Agent,
+    Load,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +58,13 @@ struct Scenario {
     #[serde(default)] time_jump: Option<String>,
     #[serde(default)] process: Option<ProcessSpec>,
     #[serde(default)] http: Option<HttpSpec>,
+    #[serde(default)] agent: Option<AgentSpec>,
+    #[serde(default)] load: Option<LoadSpec>,
+    /// Per-service resource budget. A frontend scenario and a backend
+    /// scenario can declare different envelopes so each part of the app is
+    /// tracked against the plan it actually runs on; when absent, the
+    /// run-level envelope (or its `--max-cpu` / `--max-rss-mb` overrides) applies.
+    #[serde(default)] envelope: Option<ResourceEnvelope>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +89,64 @@ struct HttpSpec {
     #[serde(default)] body: Option<String>,
     #[serde(default)] expected_status: Vec<u16>,
     #[serde(default)] expected_body_contains: Vec<String>,
+    #[serde(default)] expected_body_not_contains: Vec<String>,
+    #[serde(default)] max_duration_ms: Option<u64>,
+}
+
+/// Evidence the operator agent must have produced before `verify` runs. The
+/// agent performs the flow (UI, database, file system) with its own tools and
+/// writes the declared artifacts; the engine then notarizes them into the
+/// receipt without ever driving the app itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct AgentSpec {
+    /// What the operator agent must do and prove, addressed to the agent.
+    #[serde(default)] brief: String,
+    /// Files the agent must have written before this scenario is verified.
+    #[serde(default)] evidence: Vec<AgentEvidence>,
+}
+
+/// One expected artifact of an agent-driven flow, relative to the project root.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct AgentEvidence {
+    /// Project-relative path of the artifact (transcript, screenshot, query dump).
+    path: String,
+    /// Substrings that must appear in the artifact (lossy-decoded for binaries).
+    #[serde(default)] must_contain: Vec<String>,
+    /// Smallest acceptable artifact size in bytes; guards against empty stubs.
+    #[serde(default)] min_bytes: Option<u64>,
+}
+
+/// A concurrent load window against one endpoint: N virtual users hammering
+/// the URL for a fixed duration, gated on error rate and tail latency.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct LoadSpec {
+    url: String,
+    #[serde(default = "default_http_method")] method: String,
+    #[serde(default)] headers: BTreeMap<String, String>,
+    /// Concurrent virtual users. Capped at 256 worker threads.
+    #[serde(default = "default_load_concurrency")] concurrency: u32,
+    /// Wall-clock length of the load window in seconds. Capped at 600.
+    #[serde(default = "default_load_duration")] duration_seconds: u64,
+    /// Highest acceptable share of failed requests, in percent. A failure is
+    /// a transport error or a status outside 2xx/3xx.
+    #[serde(default = "default_load_error_rate")] max_error_rate_percent: f64,
+    /// Highest acceptable 95th-percentile latency, in milliseconds.
+    #[serde(default)] max_p95_ms: Option<u64>,
+}
+
+fn default_load_concurrency() -> u32 {
+    10
+}
+
+fn default_load_duration() -> u64 {
+    10
+}
+
+fn default_load_error_rate() -> f64 {
+    1.0
 }
 
 fn default_http_method() -> String {
@@ -89,6 +160,45 @@ fn default_http_method() -> String {
 enum Outcome {
     Process(ProcessObservation),
     Http(HttpObservation),
+    Agent(AgentObservation),
+    Load(LoadObservation),
+}
+
+/// One completed request from a load worker.
+struct LoadSample {
+    /// HTTP status, or None for a transport error (timeout, connection refused).
+    status: Option<u16>,
+    latency_ms: u64,
+}
+
+/// Aggregated result of a load window.
+struct LoadObservation {
+    total: u64,
+    ok: u64,
+    failed: u64,
+    error_rate_percent: f64,
+    requests_per_second: f64,
+    p50_ms: u64,
+    p95_ms: u64,
+    max_ms: u64,
+    /// (status, count) pairs for every observed HTTP status.
+    status_counts: Vec<(u16, u64)>,
+}
+
+/// The notarized result of one declared agent evidence artifact.
+struct AgentEvidenceResult {
+    /// Scenario-declared path, relative to the project root.
+    path: String,
+    found: bool,
+    bytes: u64,
+    /// First must_contain marker absent from the artifact, when any.
+    missing_marker: Option<String>,
+    /// Raw contents read at verification time; None when the file is missing.
+    contents: Option<Vec<u8>>,
+}
+
+struct AgentObservation {
+    results: Vec<AgentEvidenceResult>,
 }
 
 struct ProcessObservation {
@@ -130,6 +240,7 @@ struct TelemetryReport {
     peak_ram_mb: u64,
     samples: Vec<Value>,
     runaway_cpu_loop: Option<String>,
+    safety_stop: Option<String>,
 }
 
 struct Evaluation {
@@ -175,15 +286,51 @@ struct LoadFailure {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Verify every scenario (or the one matching `scenario_filter`), writing
-/// evidence and receipts. Exits with code 2 when the project is not
-/// initialized and code 1 when any receipt is failed or blocked.
-pub fn run(path: Option<PathBuf>, scenario_filter: Option<String>, fail_fast: bool) -> Result<()> {
+/// Verify scenarios matching the optional id/tag filters, writing evidence and
+/// receipts. Exits with code 2 when the project is not initialized and code 1
+/// when any receipt is failed or blocked.
+///
+/// `max_cpu_percent` / `max_rss_mb` override the resource envelope for this
+/// run; passing neither uses the standard small-node default envelope. `limit` caps how
+/// many scenario files are considered, for incremental ramping (10 → 100 → 1k).
+pub fn run(
+    path: Option<PathBuf>,
+    scenario_filter: Option<String>,
+    tag_filter: Option<String>,
+    max_cpu_percent: Option<f32>,
+    max_rss_mb: Option<u64>,
+    limit: Option<usize>,
+    fail_fast: bool,
+    heavy: bool,
+) -> Result<()> {
     let root = resolve_root(path);
     if !root.join(".testkit").is_dir() {
         eprintln!("TestKit not initialized here. Run `testkit init` first.");
         std::process::exit(2);
     }
+
+    // The user never declares machine capacity: it is measured, and the
+    // default envelope is lowered to what this host can safely give.
+    let host = HostProfile::detect();
+    println!(
+        "Host: {} ({} cores, {} MB RAM) — safe load cap {} local / {} remote workers, process ceiling {} MB{}",
+        host.class.label(),
+        host.cpu_cores,
+        host.total_ram_mb,
+        host.max_local_load_workers,
+        host.max_remote_load_workers,
+        host.host_rss_ceiling_mb,
+        if heavy { " (--heavy: caps lifted by explicit opt-in)" } else { "" }
+    );
+    let envelope = if max_cpu_percent.is_none() && max_rss_mb.is_none() {
+        host.default_envelope()
+    } else {
+        let defaults = ResourceEnvelope::default();
+        ResourceEnvelope::custom(
+            max_cpu_percent.unwrap_or(defaults.max_cpu_percent),
+            max_rss_mb.unwrap_or(defaults.max_rss_mb),
+        )
+    };
 
     let store = EvidenceStore::new(&root);
     store
@@ -195,26 +342,43 @@ pub fn run(path: Option<PathBuf>, scenario_filter: Option<String>, fail_fast: bo
         .with_context(|| format!("creating receipt directory {}", receipts_dir.display()))?;
 
     let scenarios_dir = root.join(".testkit").join("scenarios");
-    let files = collect_scenario_files(&scenarios_dir)?;
-    if files.is_empty() {
-        println!("No scenarios found in {}.", scenarios_dir.display());
-        return Ok(());
+    let all_files = collect_scenario_files(&scenarios_dir)?;
+    if all_files.is_empty() {
+        eprintln!(
+            "No scenarios found in {} — nothing was proven. Add a scenario for each declared invariant, then re-run `testkit verify`.",
+            scenarios_dir.display()
+        );
+        std::process::exit(1);
     }
+    let files: &[PathBuf] = match limit {
+        Some(limit) => &all_files[..limit.min(all_files.len())],
+        None => &all_files,
+    };
 
     let report = verify_scenarios(
         &root,
         &store,
         &receipts_dir,
-        &files,
+        files,
         scenario_filter.as_deref(),
+        tag_filter.as_deref(),
+        envelope,
         fail_fast,
+        host,
+        heavy,
     )?;
 
     if report.matched == 0 {
         if let Some(filter) = scenario_filter.as_deref() {
             eprintln!("No scenarios matched id '{filter}'.");
         }
-        return Ok(());
+        if let Some(tag) = tag_filter.as_deref() {
+            eprintln!("No scenarios matched invariant tag '{tag}'.");
+        }
+        if scenario_filter.is_none() && tag_filter.is_none() {
+            eprintln!("No scenarios were run — nothing was proven.");
+        }
+        std::process::exit(1);
     }
 
     println!(
@@ -238,7 +402,11 @@ fn verify_scenarios(
     receipts_dir: &Path,
     files: &[PathBuf],
     filter: Option<&str>,
+    tag_filter: Option<&str>,
+    envelope: ResourceEnvelope,
     fail_fast: bool,
+    host: HostProfile,
+    heavy: bool,
 ) -> Result<VerificationReport> {
     let mut tally = Tally::default();
     let mut matched = 0usize;
@@ -249,8 +417,11 @@ fn verify_scenarios(
                 if filter.is_some_and(|id| id != scenario.id.as_str()) {
                     continue;
                 }
+                if tag_filter.is_some_and(|tag| !scenario.invariant.contains(tag)) {
+                    continue;
+                }
                 matched += 1;
-                let verdict = verify_scenario(root, store, receipts_dir, &scenario)?;
+                let verdict = verify_scenario(root, store, receipts_dir, &scenario, envelope, host, heavy)?;
                 print_verdict(
                     verdict.status,
                     &scenario.id,
@@ -284,13 +455,19 @@ fn verify_scenario(
     store: &EvidenceStore,
     receipts_dir: &Path,
     scenario: &Scenario,
+    run_envelope: ResourceEnvelope,
+    host: HostProfile,
+    heavy: bool,
 ) -> Result<Verdict> {
+    // A scenario may carry its own budget (frontend vs backend tracked
+    // separately); the run-level envelope is the fallback.
+    let envelope = scenario.envelope.unwrap_or(run_envelope);
     let stem = evidence_stem(&scenario.id);
     let fake_now = compute_fake_now(scenario.time_jump.as_deref());
-    let execution = execute_scenario(root, scenario, &fake_now);
+    let execution = execute_scenario(root, scenario, &fake_now, envelope, host, heavy);
 
     record_evidence(store, scenario, &stem, &execution)?;
-    let evaluation = evaluate_scenario(scenario, &execution, &stem);
+    let evaluation = evaluate_scenario(scenario, &execution, &stem, envelope);
     let evidence_hash = store
         .hash_tree()
         .context("hashing the evidence bundle")?;
@@ -309,15 +486,30 @@ fn verify_scenario(
     })
 }
 
-fn execute_scenario(root: &Path, scenario: &Scenario, fake_now: &str) -> Execution {
+fn execute_scenario(
+    root: &Path,
+    scenario: &Scenario,
+    fake_now: &str,
+    envelope: ResourceEnvelope,
+    host: HostProfile,
+    heavy: bool,
+) -> Execution {
     match scenario.kind {
         ScenarioKind::Process => match &scenario.process {
-            Some(spec) => execute_process(root, spec, fake_now),
+            Some(spec) => execute_process(root, spec, fake_now, envelope, host),
             None => Execution::blocked("scenario has kind 'process' but no process block", fake_now),
         },
         ScenarioKind::Http => match &scenario.http {
-            Some(spec) => execute_http(spec, fake_now),
+            Some(spec) => execute_http(spec, fake_now, envelope, host),
             None => Execution::blocked("scenario has kind 'http' but no http block", fake_now),
+        },
+        ScenarioKind::Agent => match &scenario.agent {
+            Some(spec) => execute_agent(root, spec, fake_now),
+            None => Execution::blocked("scenario has kind 'agent' but no agent block", fake_now),
+        },
+        ScenarioKind::Load => match &scenario.load {
+            Some(spec) => execute_load(spec, fake_now, host, heavy),
+            None => Execution::blocked("scenario has kind 'load' but no load block", fake_now),
         },
     }
 }
@@ -338,7 +530,7 @@ fn compute_fake_now(jump: Option<&str>) -> String {
 // Process execution
 // ---------------------------------------------------------------------------
 
-fn execute_process(root: &Path, spec: &ProcessSpec, fake_now: &str) -> Execution {
+fn execute_process(root: &Path, spec: &ProcessSpec, fake_now: &str, envelope: ResourceEnvelope, host: HostProfile) -> Execution {
     let started = Instant::now();
     let child = match spawn_process(spec, root, fake_now) {
         Ok(child) => child,
@@ -367,8 +559,14 @@ fn execute_process(root: &Path, spec: &ProcessSpec, fake_now: &str) -> Execution
         let _ = tx.send(message);
     });
 
-    let watcher = TelemetryWatcher::new(pid, ResourceEnvelope::twelve_dollar_server());
-    let (outcome, telemetry) = await_worker(rx, watcher);
+    let watcher = TelemetryWatcher::new(pid, envelope);
+    let (outcome, telemetry) = await_worker(
+        rx,
+        watcher,
+        Duration::from_secs(host.process_timeout_seconds),
+        Some(pid),
+        Some(host.host_rss_ceiling_mb),
+    );
 
     Execution {
         outcome,
@@ -403,7 +601,7 @@ fn spawn_process(spec: &ProcessSpec, root: &Path, fake_now: &str) -> io::Result<
 // HTTP execution
 // ---------------------------------------------------------------------------
 
-fn execute_http(spec: &HttpSpec, fake_now: &str) -> Execution {
+fn execute_http(spec: &HttpSpec, fake_now: &str, envelope: ResourceEnvelope, host: HostProfile) -> Execution {
     let started = Instant::now();
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
     let spec = spec.clone();
@@ -416,8 +614,14 @@ fn execute_http(spec: &HttpSpec, fake_now: &str) -> Execution {
 
     // An HTTP probe has no child process, so the CLI samples itself. That is a
     // host-level proxy for memory health, not the target server's footprint.
-    let watcher = TelemetryWatcher::new(std::process::id(), ResourceEnvelope::twelve_dollar_server());
-    let (outcome, telemetry) = await_worker(rx, watcher);
+    let watcher = TelemetryWatcher::new(std::process::id(), envelope);
+    let (outcome, telemetry) = await_worker(
+        rx,
+        watcher,
+        Duration::from_secs(host.process_timeout_seconds),
+        None,
+        None,
+    );
 
     Execution {
         outcome,
@@ -472,29 +676,265 @@ fn perform_http(spec: &HttpSpec, fake_now: &str) -> WorkerMessage {
 }
 
 // ---------------------------------------------------------------------------
+// Agent evidence notarization
+// ---------------------------------------------------------------------------
+
+/// An `agent` scenario does not drive anything: it observes artifacts the
+/// operator agent has already written into the workspace and collects them for
+/// notarization. Missing artifacts block the receipt rather than failing it —
+/// they mean the flow was never performed, not that the app misbehaved.
+fn execute_agent(root: &Path, spec: &AgentSpec, fake_now: &str) -> Execution {
+    let started = Instant::now();
+    let results = spec
+        .evidence
+        .iter()
+        .map(|entry| {
+            let contents = match fs::read(root.join(&entry.path)) {
+                Ok(contents) => Some(contents),
+                Err(_) => None,
+            };
+            let bytes = contents.as_ref().map_or(0, |blob| blob.len() as u64);
+            let missing_marker = contents.as_ref().and_then(|blob| {
+                let text = String::from_utf8_lossy(blob);
+                entry
+                    .must_contain
+                    .iter()
+                    .find(|needle| !text.contains(needle.as_str()))
+                    .cloned()
+            });
+            AgentEvidenceResult {
+                path: entry.path.clone(),
+                found: contents.is_some(),
+                bytes,
+                missing_marker,
+                contents,
+            }
+        })
+        .collect();
+
+    Execution {
+        outcome: Ok(Outcome::Agent(AgentObservation { results })),
+        telemetry: TelemetryReport::default(),
+        duration_ms: millis(started.elapsed()),
+        fake_now: fake_now.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Load generation
+// ---------------------------------------------------------------------------
+
+/// Runs a concurrent load window against one endpoint. Each virtual user is
+/// a worker thread issuing blocking requests until the deadline; results
+/// stream back over a channel and are aggregated into error rate, throughput,
+/// and latency percentiles.
+///
+// The generator measures the endpoint's answers, not its host's resources:
+// the load workers' own CPU/RAM says nothing about the server under test.
+// Server-side footprint comes from the platform (docker stats, provider
+// dashboards) captured as agent evidence alongside the load scenario.
+fn execute_load(spec: &LoadSpec, fake_now: &str, host: HostProfile, heavy: bool) -> Execution {
+    let started = Instant::now();
+    if !heavy {
+        let (workers, seconds, capped) = host.cap_load(
+            spec.concurrency,
+            spec.duration_seconds,
+            target_is_local(&spec.url),
+        );
+        if capped {
+            return Execution::blocked(
+                format!(
+                    "load scenario asks for {} workers for {}s, above this {} host's safe cap ({} workers / {}s). The invariant is NOT proven here — run it in the TestKit Cloud sandbox, or pass --heavy to accept the load on this machine.",
+                    spec.concurrency,
+                    spec.duration_seconds,
+                    host.class.label(),
+                    workers,
+                    seconds
+                ),
+                fake_now,
+            );
+        }
+    }
+    let deadline = started + Duration::from_secs(spec.duration_seconds.min(MAX_LOAD_SECONDS));
+    let workers = spec.concurrency.clamp(1, MAX_LOAD_WORKERS);
+    let (tx, rx) = mpsc::channel::<LoadSample>();
+
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &spec.headers {
+        let header_error = match reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+            Err(_) => Some(format!("invalid header name '{name}'")),
+            Ok(header_name) => match reqwest::header::HeaderValue::from_str(value) {
+                Err(_) => Some(format!("invalid value for header '{name}'")),
+                Ok(header_value) => {
+                    default_headers.insert(header_name, header_value);
+                    None
+                }
+            },
+        };
+        if let Some(error) = header_error {
+            return Execution::blocked(error, fake_now);
+        }
+    }
+
+    for _ in 0..workers {
+        let tx = tx.clone();
+        let spec = spec.clone();
+        let fake_now = fake_now.to_string();
+        let default_headers = default_headers.clone();
+        thread::spawn(move || {
+            let client = match Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .default_headers(default_headers)
+                .build()
+            {
+                Ok(client) => client,
+                Err(_) => return,
+            };
+            let method = match reqwest::Method::from_bytes(spec.method.as_bytes()) {
+                Ok(method) => method,
+                Err(_) => return,
+            };
+            while Instant::now() < deadline {
+                let request_started = Instant::now();
+                let response = client
+                    .request(method.clone(), &spec.url)
+                    .header("X-Testkit-Fake-Now", &fake_now)
+                    .send();
+                let latency_ms = millis(request_started.elapsed());
+                let sample = match response {
+                    Ok(response) => LoadSample {
+                        status: Some(response.status().as_u16()),
+                        latency_ms,
+                    },
+                    Err(_) => LoadSample {
+                        status: None,
+                        latency_ms,
+                    },
+                };
+                if tx.send(sample).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let mut latencies: Vec<u64> = Vec::new();
+    let mut statuses: BTreeMap<u16, u64> = BTreeMap::new();
+    let mut ok = 0u64;
+    let mut failed = 0u64;
+    for sample in rx {
+        if latencies.len() < MAX_LOAD_SAMPLES {
+            latencies.push(sample.latency_ms);
+        }
+        match sample.status {
+            Some(status) => {
+                *statuses.entry(status).or_insert(0) += 1;
+                if (200..400).contains(&status) {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            None => failed += 1,
+        }
+    }
+    // The rx loop above ends only when every worker has finished and dropped
+    // its sender, so all in-flight requests are accounted for here.
+    latencies.sort_unstable();
+    let total = ok + failed;
+    let elapsed_seconds = started.elapsed().as_secs_f64().max(0.001);
+    let observation = LoadObservation {
+        total,
+        ok,
+        failed,
+        error_rate_percent: if total == 0 {
+            100.0
+        } else {
+            failed as f64 * 100.0 / total as f64
+        },
+        requests_per_second: total as f64 / elapsed_seconds,
+        p50_ms: percentile(&latencies, 50),
+        p95_ms: percentile(&latencies, 95),
+        max_ms: latencies.last().copied().unwrap_or(0),
+        status_counts: statuses.into_iter().collect(),
+    };
+
+    Execution {
+        outcome: Ok(Outcome::Load(observation)),
+        telemetry: TelemetryReport::default(),
+        duration_ms: millis(started.elapsed()),
+        fake_now: fake_now.to_string(),
+    }
+}
+
+/// The p-th percentile of a pre-sorted slice (0 when empty).
+fn percentile(sorted: &[u64], p: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let index = (sorted.len() * p / 100).min(sorted.len() - 1);
+    sorted[index]
+}
+
+// ---------------------------------------------------------------------------
 // Telemetry
 // ---------------------------------------------------------------------------
 
 fn await_worker(
     receiver: Receiver<WorkerMessage>,
     mut watcher: TelemetryWatcher,
+    timeout: Duration,
+    kill_pid: Option<u32>,
+    rss_ceiling_mb: Option<u64>,
 ) -> (WorkerMessage, TelemetryReport) {
-    let deadline = Instant::now() + HARD_TIMEOUT;
-    let mut samples_taken = 0usize;
+    let deadline = Instant::now() + timeout.min(HARD_TIMEOUT);
+    let mut safety_stop: Option<String> = None;
 
     let message = loop {
-        if samples_taken < MAX_SAMPLES {
-            let _ = watcher.sample_now();
-            samples_taken += 1;
+        // Sample for the whole run: a leak that creeps in at minute two must
+        // still reach the receipt. The watcher bounds what it retains by
+        // decimating, so memory stays flat no matter how long the run takes.
+        let sample = watcher.sample_now();
+
+        // Host protection: a process under test that breaches the measured
+        // RSS ceiling is stopped before it can swap, overheat, or OOM the
+        // machine. The receipt records the stop as a violation.
+        if safety_stop.is_none() {
+            if let (Some(_pid), Some(ceiling)) = (kill_pid, rss_ceiling_mb) {
+                if sample.rss_mb > ceiling {
+                    watcher.kill();
+                    safety_stop = Some(format!(
+                        "stopped by host safety: process RSS {} MB exceeded this machine's {} MB ceiling",
+                        sample.rss_mb, ceiling
+                    ));
+                }
+            }
         }
 
         match receiver.recv_timeout(SAMPLE_INTERVAL) {
             Ok(message) => break message,
             Err(RecvTimeoutError::Timeout) => {
                 if Instant::now() >= deadline {
+                    if kill_pid.is_some() {
+                        watcher.kill();
+                        safety_stop = Some(format!(
+                            "stopped by host safety: scenario exceeded its {}s timeout",
+                            timeout.as_secs()
+                        ));
+                        // Give the killed worker a moment to report output.
+                        match receiver.recv_timeout(Duration::from_secs(2)) {
+                            Ok(message) => break message,
+                            Err(_) => {
+                                break Err(
+                                    "scenario timed out and was stopped".to_string()
+                                )
+                            }
+                        }
+                    }
                     break Err(format!(
-                        "scenario did not finish within {}s; the worker may still be running",
-                        HARD_TIMEOUT.as_secs()
+                        "scenario did not finish within {}s",
+                        timeout.as_secs()
                     ));
                 }
             }
@@ -504,7 +944,9 @@ fn await_worker(
         }
     };
 
-    (message, telemetry_report(&watcher))
+    let mut report = telemetry_report(&watcher);
+    report.safety_stop = safety_stop;
+    (message, report)
 }
 
 fn telemetry_report(watcher: &TelemetryWatcher) -> TelemetryReport {
@@ -529,6 +971,7 @@ fn telemetry_report(watcher: &TelemetryWatcher) -> TelemetryReport {
         peak_ram_mb,
         samples,
         runaway_cpu_loop,
+        safety_stop: None,
     }
 }
 
@@ -588,10 +1031,87 @@ fn record_evidence(
             )
             .context("writing the response log")?;
         }
+        Ok(Outcome::Agent(observation)) => {
+            // Copy each artifact into the evidence store so the receipt's
+            // evidence hash covers exactly what was verified.
+            for result in &observation.results {
+                if let Some(contents) = &result.contents {
+                    let file_name = Path::new(&result.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "artifact.bin".to_string());
+                    store
+                        .write_bytes(&format!("agent/{stem}"), &file_name, contents)
+                        .context("copying agent evidence into the store")?;
+                }
+            }
+            let spec = scenario.agent.as_ref();
+            let trace = json!({
+                "scenario": &scenario.id,
+                "description": &scenario.description,
+                "kind": "agent",
+                "brief": spec.map(|spec| spec.brief.as_str()).unwrap_or(""),
+                "evidence": observation
+                    .results
+                    .iter()
+                    .map(|result| json!({
+                        "path": &result.path,
+                        "found": result.found,
+                        "bytes": result.bytes,
+                        "missing_marker": &result.missing_marker,
+                    }))
+                    .collect::<Vec<_>>(),
+                "fake_now": fake_now,
+            });
+            store.write_json("traces", &format!("{stem}.json"), &trace)
+                .context("writing the agent trace")?;
+        }
+        Ok(Outcome::Load(observation)) => {
+            let spec = scenario.load.as_ref();
+            let statuses: Vec<_> = observation
+                .status_counts
+                .iter()
+                .map(|(status, count)| json!({ "status": status, "count": count }))
+                .collect();
+            let trace = json!({
+                "scenario": &scenario.id,
+                "description": &scenario.description,
+                "kind": "load",
+                "url": spec.map(|spec| spec.url.as_str()).unwrap_or(""),
+                "method": spec.map(|spec| spec.method.as_str()).unwrap_or("GET"),
+                "concurrency": spec.map(|spec| spec.concurrency).unwrap_or(0),
+                "duration_seconds": spec.map(|spec| spec.duration_seconds).unwrap_or(0),
+                "total_requests": observation.total,
+                "ok": observation.ok,
+                "failed": observation.failed,
+                "error_rate_percent": observation.error_rate_percent,
+                "requests_per_second": observation.requests_per_second,
+                "p50_ms": observation.p50_ms,
+                "p95_ms": observation.p95_ms,
+                "max_ms": observation.max_ms,
+                "statuses": statuses,
+                "fake_now": fake_now,
+            });
+            store.write_json("traces", &format!("{stem}.json"), &trace)
+                .context("writing the load trace")?;
+            store.write_json(
+                "telemetry",
+                &format!("{stem}-load.json"),
+                &json!({
+                    "note": "generator-side numbers only; the server's footprint comes from its own host, captured as agent evidence",
+                    "requests_per_second": observation.requests_per_second,
+                    "p95_ms": observation.p95_ms,
+                    "error_rate_percent": observation.error_rate_percent,
+                }),
+            )
+            .context("writing the load summary")?;
+        }
         Err(reason) => {
             let log_name = match scenario.kind {
                 ScenarioKind::Process => format!("{stem}.stderr.log"),
                 ScenarioKind::Http => format!("{stem}.response.log"),
+                ScenarioKind::Agent => format!("{stem}.agent.log"),
+                ScenarioKind::Load => format!("{stem}.load.log"),
             };
             store.write_text("logs", &log_name, &format!("execution error: {reason}\n"))
                 .context("writing the failure log")?;
@@ -603,6 +1123,8 @@ fn record_evidence(
                 "kind": match scenario.kind {
                     ScenarioKind::Process => "process",
                     ScenarioKind::Http => "http",
+                    ScenarioKind::Agent => "agent",
+                    ScenarioKind::Load => "load",
                 },
                 "program": process.map(|spec| spec.program.as_str()),
                 "args": process.map(|spec| spec.args.clone()),
@@ -630,8 +1152,13 @@ fn record_evidence(
 // Evaluation
 // ---------------------------------------------------------------------------
 
-fn evaluate_scenario(scenario: &Scenario, execution: &Execution, stem: &str) -> Evaluation {
-    let mut violations = hardware_violations(&execution.telemetry, stem);
+fn evaluate_scenario(
+    scenario: &Scenario,
+    execution: &Execution,
+    stem: &str,
+    envelope: ResourceEnvelope,
+) -> Evaluation {
+    let mut violations = hardware_violations(&execution.telemetry, stem, envelope);
 
     match &execution.outcome {
         Ok(Outcome::Process(observation)) => match &scenario.process {
@@ -651,6 +1178,46 @@ fn evaluate_scenario(scenario: &Scenario, execution: &Execution, stem: &str) -> 
             }
             None => blocked_evaluation(
                 "http output arrived without an http block".to_string(),
+                violations,
+            ),
+        },
+        Ok(Outcome::Agent(observation)) => match &scenario.agent {
+            Some(spec) => {
+                if observation.results.iter().any(|result| !result.found) {
+                    let missing = observation
+                        .results
+                        .iter()
+                        .filter(|result| !result.found)
+                        .map(|result| result.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return blocked_evaluation(
+                        format!("agent evidence missing: {missing}"),
+                        violations,
+                    );
+                }
+                let (passed, detail) = evaluate_agent(spec, observation);
+                finish_evaluation(passed, detail, violations)
+            }
+            None => blocked_evaluation(
+                "agent results arrived without an agent block".to_string(),
+                violations,
+            ),
+        },
+        Ok(Outcome::Load(observation)) => match &scenario.load {
+            Some(spec) => {
+                if observation.total == 0 {
+                    return blocked_evaluation(
+                        "load window closed without a single response — is the endpoint up?"
+                            .to_string(),
+                        violations,
+                    );
+                }
+                let (passed, detail) = evaluate_load(spec, observation);
+                finish_evaluation(passed, detail, violations)
+            }
+            None => blocked_evaluation(
+                "load results arrived without a load block".to_string(),
                 violations,
             ),
         },
@@ -728,6 +1295,22 @@ fn evaluate_http(spec: &HttpSpec, observation: &HttpObservation) -> (bool, Strin
             problems.push(format!("body missing {}", short_quote(needle)));
         }
     }
+    for needle in &spec.expected_body_not_contains {
+        if observation.body.contains(needle) {
+            problems.push(format!(
+                "body unexpectedly contains {}",
+                short_quote(needle)
+            ));
+        }
+    }
+    if let Some(max) = spec.max_duration_ms {
+        let elapsed_ms = millis(observation.duration);
+        if elapsed_ms > max {
+            problems.push(format!(
+                "duration expected <= {max}ms, observed {elapsed_ms}ms"
+            ));
+        }
+    }
 
     if problems.is_empty() {
         (
@@ -743,11 +1326,93 @@ fn evaluate_http(spec: &HttpSpec, observation: &HttpObservation) -> (bool, Strin
     }
 }
 
-fn hardware_violations(telemetry: &TelemetryReport, stem: &str) -> Vec<Violation> {
+/// Checks a load window against its declared error-rate and latency budgets.
+fn evaluate_load(spec: &LoadSpec, observation: &LoadObservation) -> (bool, String) {
+    let mut problems = Vec::new();
+
+    if observation.error_rate_percent > spec.max_error_rate_percent {
+        problems.push(format!(
+            "error rate {:.2}% exceeded the {:.2}% budget",
+            observation.error_rate_percent, spec.max_error_rate_percent
+        ));
+    }
+    if let Some(max) = spec.max_p95_ms {
+        if observation.p95_ms > max {
+            problems.push(format!(
+                "p95 latency {}ms exceeded the {max}ms budget",
+                observation.p95_ms
+            ));
+        }
+    }
+
+    if problems.is_empty() {
+        (
+            true,
+            format!(
+                "{} requests at {:.1} rps, error rate {:.2}%, p50 {}ms, p95 {}ms, max {}ms",
+                observation.total,
+                observation.requests_per_second,
+                observation.error_rate_percent,
+                observation.p50_ms,
+                observation.p95_ms,
+                observation.max_ms
+            ),
+        )
+    } else {
+        (false, problems.join("; "))
+    }
+}
+
+/// Checks markers and size floors on agent artifacts already known to exist.
+/// Missing artifacts never reach this function: they block the receipt.
+fn evaluate_agent(spec: &AgentSpec, observation: &AgentObservation) -> (bool, String) {
+    let mut problems = Vec::new();
+
+    for (entry, result) in spec.evidence.iter().zip(&observation.results) {
+        if let Some(marker) = &result.missing_marker {
+            problems.push(format!(
+                "{} missing marker {}",
+                result.path,
+                short_quote(marker)
+            ));
+        }
+        if let Some(min) = entry.min_bytes {
+            if result.bytes < min {
+                problems.push(format!(
+                    "{} is {} bytes, expected at least {min}",
+                    result.path, result.bytes
+                ));
+            }
+        }
+    }
+
+    let verified = observation.results.len();
+    if problems.is_empty() {
+        (
+            true,
+            format!("{verified} agent evidence artifact(s) notarized"),
+        )
+    } else {
+        (false, problems.join("; "))
+    }
+}
+
+fn hardware_violations(
+    telemetry: &TelemetryReport,
+    stem: &str,
+    envelope: ResourceEnvelope,
+) -> Vec<Violation> {
     let mut violations = Vec::new();
-    let envelope = ResourceEnvelope::twelve_dollar_server();
     let evidence_ref = Some(format!("telemetry/{stem}.json"));
 
+    if let Some(stop) = &telemetry.safety_stop {
+        violations.push(Violation {
+            invariant: "HOST_SAFETY".to_string(),
+            severity: Severity::High,
+            message: stop.clone(),
+            evidence_ref: Some(format!("evidence/telemetry/{stem}.json")),
+        });
+    }
     if telemetry.peak_ram_mb > envelope.max_rss_mb {
         violations.push(Violation {
             invariant: "RAM_CEILING".to_string(),

@@ -1,4 +1,5 @@
 ---
+name: testkit-architect
 description: "Designs the stack, data model, API contracts, and numbered hard invariants that TestKit verifies; owns .testkit/brain/architecture.md and gates Phase 2 on human sign-off."
 mode: subagent
 color: "#06b6d4"

@@ -141,7 +141,10 @@ impl Receipt {
 
     /// Returns `true` when the status and severity together block a release.
     pub fn is_blocking(&self) -> bool {
-        matches!(self.status, ReceiptStatus::Failed | ReceiptStatus::Blocked)
+        matches!(
+            self.status,
+            ReceiptStatus::Failed | ReceiptStatus::Blocked | ReceiptStatus::NotProven
+        )
             && self.severity.is_blocking()
     }
 
@@ -420,7 +423,9 @@ mod tests {
         let cases = [
             (ReceiptStatus::Passed, Severity::P0, false),
             (ReceiptStatus::Passed, Severity::Low, false),
-            (ReceiptStatus::NotProven, Severity::P0, false),
+            (ReceiptStatus::NotProven, Severity::P0, true),
+            (ReceiptStatus::NotProven, Severity::High, true),
+            (ReceiptStatus::NotProven, Severity::Low, false),
             (ReceiptStatus::Failed, Severity::P0, true),
             (ReceiptStatus::Failed, Severity::High, true),
             (ReceiptStatus::Failed, Severity::Medium, false),

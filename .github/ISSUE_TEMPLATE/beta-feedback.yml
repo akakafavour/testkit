@@ -1,0 +1,32 @@
+name: Beta feedback
+description: Report how TestKit behaved in your host and project
+labels: [beta]
+body:
+  - type: input
+    id: host
+    attributes:
+      label: Host agent and OS
+      placeholder: e.g. ZCode on Windows 11, Claude Code on Ubuntu 24.04
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: Exact command or hook, what you expected, what occurred. Redact secrets and personal data.
+    validations:
+      required: true
+  - type: textarea
+    id: receipt
+    attributes:
+      label: Receipt or gate output (redacted)
+      render: json
+  - type: dropdown
+    id: gate
+    attributes:
+      label: Gate behaviour
+      options:
+        - Blocked something it should not have
+        - Let through something it should have blocked (false green)
+        - Behaved correctly
+        - Not gate related

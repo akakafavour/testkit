@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "testkit hook pre-tool-use",
+            "description": "Gate ship commands (git commit/push/merge, PR create/merge, publish, deploy) on verified receipts. Ordinary commands are never blocked; ungoverned repos are untouched."
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "testkit hook stop",
+            "description": "Warn at session end when the TestKit ship gate is blocked. Advisory only; never traps the session."
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -21,7 +21,7 @@
     "build": "cargo build --release",
     "build:cli": "cargo build --release -p testkit-cli",
     "build:daemon": "cargo build --release -p testkit-daemon",
-    "install:local": "cargo install --path crates/testkit-cli && cargo install --path crates/testkit-daemon"
+    "install:local": "cargo install --force --path crates/testkit-cli && cargo install --force --path crates/testkit-daemon"
   },
   "bin": {
     "testkit": "./target/release/testkit",

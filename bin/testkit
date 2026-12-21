@@ -1,0 +1,37 @@
+#!/bin/sh
+# TestKit plugin launcher: find the installed engine binary.
+# The plugin teaches and gates; the engine is installed separately
+# (see README "Installation"). This launcher only bridges PATH gaps,
+# e.g. ~/.cargo/bin missing from a host agent's shell PATH.
+set -eu
+
+if [ -n "${TESTKIT_BIN:-}" ] && [ -x "${TESTKIT_BIN}" ]; then
+  exec "${TESTKIT_BIN}" "$@"
+fi
+
+for candidate in \
+  "$HOME/.cargo/bin/testkit" \
+  "$HOME/.local/bin/testkit" \
+  "/usr/local/bin/testkit"
+do
+  if [ -x "$candidate" ]; then
+    exec "$candidate" "$@"
+  fi
+done
+
+# Fall back to PATH, excluding this script's own directory to avoid recursion.
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+  if [ -n "$dir" ] && [ "$dir" != "$self_dir" ] && [ -x "$dir/testkit" ]; then
+    IFS=$old_ifs
+    exec "$dir/testkit" "$@"
+  fi
+done
+IFS=$old_ifs
+
+echo "testkit engine not found. Install it first:" >&2
+echo "  git clone https://github.com/akakafavour/testkit && cd testkit && cargo install --force --path crates/testkit-cli" >&2
+echo "See https://github.com/akakafavour/testkit#installation" >&2
+exit 127

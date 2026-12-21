@@ -1,0 +1,27 @@
+{
+  "name": "testkit",
+  "owner": {
+    "name": "Akaka Favour"
+  },
+  "description": "TestKit \u2014 verification gate for agent-written code.",
+  "plugins": [
+    {
+      "name": "testkit",
+      "source": "./",
+      "description": "Verification gate for agent-written code: invariants declared before code, deterministic scenarios, tamper-evident receipts, ship gate.",
+      "version": "1.0.0",
+      "author": {
+        "name": "Akaka Favour"
+      },
+      "license": "MIT",
+      "keywords": [
+        "testing",
+        "verification",
+        "invariants",
+        "receipts",
+        "gate",
+        "ai-agents"
+      ]
+    }
+  ]
+}

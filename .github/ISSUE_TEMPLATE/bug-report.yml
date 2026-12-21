@@ -1,0 +1,24 @@
+name: Bug report
+description: Something in the engine, skills, hooks, or packaging is wrong
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: TestKit version and host/OS
+      placeholder: testkit --version output, host agent, OS
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Smallest scenario/project that shows it. No secrets.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual
+    validations:
+      required: true

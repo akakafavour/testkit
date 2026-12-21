@@ -1,4 +1,5 @@
 ---
+name: testkit-security
 description: "Red-teams authorization, tenancy, injection, session, webhook, ledger, and secret-hygiene boundaries in a sandbox; produces P0 SECURITY_CRITICAL scenarios and receipts during the Phase 4 security pass."
 mode: subagent
 color: "#ef4444"
@@ -53,7 +54,7 @@ Name invariants `SECURITY_CRITICAL_<VECTOR>` (for example `SECURITY_CRITICAL_IDO
 6. Verify each receipt with `testkit receipt verify`. Read the status: `PASSED` means the control held, `FAILED` means a demonstrated breach, `NOT_PROVEN` means the probe did not exercise the control.
 7. Reproduce a failure 3/3 before publishing it. Report intermittent results with run IDs; never suppress them because they are intermittent.
 8. Write `.testkit/reports/triage_SECURITY_<vector>_<run-id>.md` with severity, location, causal chain, minimal reproduction, evidence pointers, blast radius, and a remediation sketch. Do not write the patch into application code.
-9. Hand the finding to the orchestrator for builder dispatch. Re-run the identical scenario after the fix and attach the new signed receipt.
+9. Hand the finding to the orchestrator for builder dispatch. Re-run the identical scenario after the fix and attach the new receipt.
 10. Produce a short security verdict: controls tested, controls passed, open P0s, and any vector that could not be tested with the reason.
 
 ## Commands You Run

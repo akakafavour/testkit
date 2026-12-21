@@ -6,6 +6,35 @@
 
 ---
 
+## ⚠️ Implementation Status — Read Before Citing This Document
+
+This document is the **target architecture**. It mixes shipped behavior with design vision. As of v1.0.0, the implemented engine is:
+
+**Shipped (Rust workspace, `crates/`):**
+- `testkit init` — deterministic `.testkit/` provisioning, `.gitignore` hygiene, `TESTKIT.md` drop.
+- `testkit map` — the two-witness semantic map orchestration: deterministic stack detection from dependency manifests (`stack.json`), machine mapping (dedicated `extractor-<framework>` binaries when present, else the bundled **grammar-driven generic mapper** — community Tree-sitter grammars installed once by the agent, no per-framework parsers built by TestKit), the agent-tour brief (the universal fallback — every framework, language, and platform is mappable from day one, by the agent), map validation, and reconciliation (`agreed` / `machine_only` / `agent_only` findings written to `map.reconciliation.json`). See §13.
+- `testkit verify` — scenario execution with four scenario kinds: `process` (spawn a program with `TESTKIT_FAKE_NOW` injected), `http` (request with `X-Testkit-Fake-Now` header; status, body markers, negated markers, timing budget), `agent` (the operator agent drives the flow and writes declared evidence artifacts; the engine verifies and notarizes them — missing evidence blocks the receipt), and `load` (concurrent virtual users against one endpoint, gated on error rate and p95 latency). Whole-run CPU/RAM telemetry, runaway detection, evidence capture, tamper-evident receipts. Filters: `--scenario <id>`, `--tag <tag>`, `--limit <n>` for incremental ramping; per-run envelope overrides `--max-cpu` / `--max-rss-mb`; `--fail-fast`.
+- Per-service resource envelopes: each scenario can declare its own budget (frontend vs backend tracked separately), with run-level flags as fallback and hosting-plan presets (edge 128 MB, Render free 512 MB, serverless-function 1 GB, standard small-node 1.5 GB, high-throughput 8 GB). Envelopes are declared per app and per part — the engine ships no opinion about what your hosting should cost.
+- `testkit gate` — receipt ledger evaluation with 4-way verdicts (`PASSED` / `FAILED` / `NOT_PROVEN` / `BLOCKED`) and P0/HIGH blocking.
+- `testkit receipt list | latest | verify` — ledger inspection and integrity verification.
+- `testkitd` — a directory-watch daemon that logs `.testkit/` change events (no AST map, no warm harnesses yet).
+- Receipts carry a **SHA-256 integrity hash** (tamper-evident), not an asymmetric signature.
+- A runnable worked example (`examples/demo/`) and a GitHub Actions CI matrix (Linux + Windows, `cargo test --workspace`).
+
+**Vision, not yet implemented (do not assume it exists):**
+- The TypeScript/Node daemon architecture, live 8-layer watcher fabric (§4), and a warm semantic-map daemon.
+- Machine mapping itself: TestKit builds **no per-framework mapper binaries**. The bundled generic mapper (a grammar-driven Node script provisioned by `testkit init` into `.testkit/extractors/`) uses community Tree-sitter grammars — the agent installs `web-tree-sitter` + `tree-sitter-wasms` once — plus built-in per-framework convention rules (Next.js and Nuxt via file-system scanning, Express/FastAPI/Flask/Actix via grammar queries). It has not been exercised end-to-end yet; dedicated `extractor-*` binaries remain open for optimization, and grammar coverage grows with the ecosystem.
+- AST feature extraction at scale, state-machine synthesis, and the combinatorial scenario engine (§8) — the map contract is its foundation; the generator is not built.
+- Automatic breaking-point search across envelopes, distributed/multi-node load generation, and baseline regression comparison across receipts.
+- Compute tiers A/B/C, remote runners, and hybrid split execution (§6) — remote targets work today only as plain scenario URLs and `ssh` process scenarios, without remote telemetry.
+- Third-party service doubling, seed-data injection, git worktree isolation (§9).
+- Production SRE witness and telemetry ingestion (§12) — real-time log connections are not built.
+- Numeric targets quoted here (2–8 ms/scenario, 10,000+ scenarios) are design goals, not measured results.
+
+When making claims about TestKit to users or in marketing, cite only the **Shipped** list, or label the rest as roadmap.
+
+---
+
 ## 1. Executive Summary
 
 > **"TestKit is the agent's testing toolkit and operating manual; the agent is the operator."**
@@ -17,7 +46,7 @@ The correct architectural paradigm is **the Tool + Skill Model (The Remotion Ana
 - **TestKit** operates identically:
   1. **The TestKit Engine & Daemon (`testkit` CLI + `testkitd`):** The deterministic mechanical substrate. It handles project initialization, process lifecycle observation, full-stack trace interception (UI, API, DB WAL, host CPU/RAM), time-travel clock virtualization, seed-matrix execution (2–8ms/scenario), and cryptographic receipt stamping.
   2. **The TestKit Skill (`SKILL.md` / `TESTKIT.md`):** The operating manual that equips any AI coding agent with the domain discipline of a Principal Systems & Reliability Engineer—teaching it *when and how* to declare invariants, probe edge cases, seed realistic volumes, and interpret receipts.
-  3. **The Coding / ShipKit Agents (The Operators):** The human-prompted intelligence. The *Architect* declares the hard invariants and $12-server resource envelopes; the *Builder* implements the code; the *Tester/Security* agents invoke TestKit's verification tools to stress-test the implementation and fix any violations.
+  3. **The Coding / ShipKit Agents (The Operators):** The human-prompted intelligence. The *Architect* declares the hard invariants and resource envelopes matched to the real deployment target; the *Builder* implements the code; the *Tester/Security* agents invoke TestKit's verification tools to stress-test the implementation and fix any violations.
 
 Rather than making unprovable claims of "zero defects" or "finding every bug," TestKit provides **honest, mathematically quantified proof of software reliability**: exactly what was discovered, what was exercised, what was verified, and what remains unreached.
 
@@ -639,3 +668,40 @@ TestKit does not stop when you click "Deploy". After your application is live wi
 
 
 
+
+---
+
+## 13. The Semantic Map Contract & Two-Witness Collaboration
+
+TestKit and the agent are collaborators, and neither grades its own work. The codebase gets **two independent floor plans**, and the comparison between them is where errors surface.
+
+### The Adapter Principle
+
+TestKit does not ship hardcoded support for 50 environments. TestKit ships a small, fixed **contract** — the scenario kinds, the evidence rules, the map schema (`testkit.map/1`), the receipt format — and **the agent fulfills the contract with whatever the environment has**. Install in an iOS project and the agent picks up `xcodebuild` and simulators; Android — gradle and adb; a Linux VPS — ssh and docker; NestJS, Vue, Angular, or raw code with no framework at all. Same contract, different tools, zero configuration. That is what "adapter" means here: the agent adapts; TestKit stays constant.
+
+### The Three Files (`.testkit/brain/`)
+
+| File | Author | What it is |
+|---|---|---|
+| `stack.json` | The engine | Deterministic stack detection from dependency manifests, recording *what it detected from*. Never the agent's guess. |
+| `map.machine.json` | The bundled generic mapper or a dedicated `extractor-<framework>` | The fast, literal witness: grammar-driven parsing (community Tree-sitter grammars; the agent installs `web-tree-sitter` + `tree-sitter-wasms` once) plus per-framework convention rules, emitting nodes, edges, and a mandatory blind-spot report. |
+| `map.agent.json` | The agent's own tour | The attentive witness: walks the codebase independently — every route, handler, screen, command, model, button, and connection — without reading the machine map. |
+
+Reconciliation (`map.reconciliation.json`) compares them:
+
+- **Agreed** nodes (same kind + path in both maps) are *proven*.
+- **Machine-only** nodes: the agent's tour missed them — the tour must revisit.
+- **Agent-only** nodes: the extractor's blind spots — extractor fixes or new invariants.
+
+Every difference is a finding, not a failure. The disagreement loop is the collaboration's most valuable output: it fixes extractors, extends the agent's attention, and surfaces the surfaces nobody is watching. Both witnesses are hashed into receipts, so nobody can quietly redraw a floor plan after the fact.
+
+### Honesty Rules of the Contract
+
+1. Every map carries its author (`machine { extractor, version }` or `agent`) — provenance is part of the artifact.
+2. Every map carries `coverage`: files scanned, files parsed, and every unreadable path with a reason. A silent miss violates the contract.
+3. The agent never reads, corrects, or copies the machine map while drawing its own. Two witnesses that compare notes stop being independent.
+4. Machine mapping is grammar-driven: TestKit builds no parsers. The community maintains Tree-sitter grammars per language (the agent installs `web-tree-sitter` + `tree-sitter-wasms` once); TestKit's bundled generic mapper applies per-framework convention rules on top; dedicated `extractor-*` executables remain an optimization path. Until a grammar is installed for the stack, the agent *is* the mapper: every framework works from day one.
+
+### What the Map Feeds
+
+The map is an accelerator, never a requirement — TestKit verifies fully without it. When it exists, it becomes the fuel for the combinatorial scenario engine (§8): every agreed surface is a candidate scenario, every surface with no scenario watching it is a coverage gap, and the state-machine synthesis reads the map instead of re-reading the code.

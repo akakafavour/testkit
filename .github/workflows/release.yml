@@ -1,0 +1,76 @@
+name: Release
+
+# Tag a version (e.g. v1.0.0-beta.1) to build the engine binaries for
+# Linux, Windows, and macOS and attach them to a GitHub release, so beta
+# testers do not need a Rust toolchain.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: testkit-linux-x86_64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: testkit-windows-x86_64.zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: testkit-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/testkit" dist/
+          cp "target/${{ matrix.target }}/release/testkitd" dist/
+          tar -czf "${{ matrix.archive }}" -C dist .
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/testkit.exe" dist/
+          Copy-Item "target/${{ matrix.target }}/release/testkitd.exe" dist/
+          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.archive }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Attach binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "TestKit ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            testkit-*.tar.gz testkit-*.zip \
+          || gh release upload "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" --clobber \
+            testkit-*.tar.gz testkit-*.zip
